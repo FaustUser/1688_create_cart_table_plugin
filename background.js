@@ -1,4 +1,4 @@
-importScripts("tracking-parser.js", "tracking-job.js", "tracking-matcher.js", "tracking-xlsx.js", "delivery-parser.js", "delivery-job.js");
+importScripts("config.js", "tracking-parser.js", "tracking-job.js", "tracking-matcher.js", "tracking-xlsx.js", "delivery-parser.js", "delivery-job.js");
 
 const TRACKING_STATE_KEY = "wb1688TrackingJob";
 const TRACKING_SOURCE_KEY = "wb1688TrackingSource";

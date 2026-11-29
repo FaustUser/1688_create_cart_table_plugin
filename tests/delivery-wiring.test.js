@@ -7,6 +7,8 @@ const popupJs = fs.readFileSync(require.resolve("../popup.js"), "utf8");
 const background = fs.readFileSync(require.resolve("../background.js"), "utf8");
 
 test("delivery control starts only for workbook orders with tracks", () => {
+  assert.match(popupHtml, /<script src="config\.js"><\/script>\s*<script src="tracking-xlsx\.js"><\/script>/);
+  assert.match(background, /importScripts\("config\.js",/);
   assert.match(popupHtml, /Проверить доставку/);
   assert.match(popupHtml, /id="deliveryFile"/);
   assert.match(popupJs, /inspectDeliveryWorkbook\(bytes\)/);

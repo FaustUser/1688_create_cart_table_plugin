@@ -25,6 +25,21 @@ test("queues only orders that have tracks", () => {
   });
 });
 
+test("skips a WeChat row while checking other rows of the same order", () => {
+  const withWeChat = sheet.replace(
+    '<row r="3"><c r="A3" t="inlineStr"><is><t>513</t></is></c><c r="B3" t="inlineStr"><is><t></t></is></c></row>',
+    '<row r="3"><c r="A3" t="inlineStr"><is><t>512</t></is></c><c r="B3" t="inlineStr"><is><t>JT3</t></is></c><c r="C3" t="inlineStr"><is><t>через wechat</t></is></c></row>'
+  );
+  assert.deepEqual(extractDeliveryOrdersFromSheetXml(withWeChat).tracksByOrder, { "512": ["JT1", "JT2"] });
+
+  const result = enrichDeliverySheetXml(withWeChat, [], {
+    "512": { JT1: "Доставлено", JT2: "В пути", JT3: "Не удалось проверить" }
+  }).xml;
+  const skippedRow = result.match(/<row r="3">[\s\S]*?<\/row>/)[0];
+  assert.doesNotMatch(skippedRow, /Не удалось проверить/);
+  assert.deepEqual(extractDeliveryOrdersFromSheetXml(result).tracksByOrder, { "512": ["JT2"] });
+});
+
 test("writes statuses in track order and leaves trackless rows blank", () => {
   const result = enrichDeliverySheetXml(sheet, [], { "512": { JT1: "Доставлено", JT2: "В пути" } });
   assert.match(result.xml, /r="B2"[\s\S]*JT1\nJT2[\s\S]*r="C2"[\s\S]*Доставлено\nВ пути/);

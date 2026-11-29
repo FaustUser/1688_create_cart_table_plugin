@@ -1,6 +1,11 @@
 (function (root) {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
+  const { deliverySkipText } = root.WB1688Config || require("./config.js");
+
+  function shouldSkipDeliveryRow(cells) {
+    return cells.some((cell) => cell.value.toLowerCase().includes(deliverySkipText.toLowerCase()));
+  }
 
   function getMatcher() {
     if (root.WB1688TrackingMatcher) return root.WB1688TrackingMatcher;
@@ -425,6 +430,7 @@
     for (const row of parseRows(xml)) {
       if (row.row === 1) continue;
       const cells = parseCells(row.xml, sharedStrings);
+      if (shouldSkipDeliveryRow(cells)) continue;
       const order = cells.find((cell) => cell.col === orderCol)?.value.trim() || "";
       const value = cells.find((cell) => cell.col === trackingCol)?.value || "";
       if (!order || !value.trim()) continue;
@@ -461,6 +467,7 @@
     let output = String(xml);
     for (const row of parseRows(output).reverse()) {
       const cells = parseCells(row.xml, sharedStrings);
+      const skipDeliveryRow = shouldSkipDeliveryRow(cells);
       const order = cells.find((cell) => cell.col === orderCol)?.value.trim() || "";
       const trackingCell = cells.find((cell) => cell.col === trackingCol);
       const tracks = (trackingCell?.value || "").split(/\r?\n/).map((track) => track.trim()).filter(Boolean);
@@ -470,6 +477,7 @@
       const attempted = Object.hasOwn(statusesByOrder, order);
       const value = row.row === 1 ? "Статус доставки" : tracks.map((track, index) => {
         const previous = oldStatuses[index] || "";
+        if (skipDeliveryRow) return previous;
         if (previous.toLocaleLowerCase("ru-RU") === "доставлено") return previous;
         const updated = statuses[track] || "";
         if (previous && ["Не удалось проверить", "Трек не найден на странице"].includes(updated)) return previous;
