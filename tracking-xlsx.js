@@ -427,10 +427,14 @@
     if (trackingCol == null) throw new Error("Не найден столбец «Трек номер».");
     const deliveryByOrder = new Map();
     const tracksByOrder = {};
+    let skippedDeliveryRows = 0;
     for (const row of parseRows(xml)) {
       if (row.row === 1) continue;
       const cells = parseCells(row.xml, sharedStrings);
-      if (shouldSkipDeliveryRow(cells)) continue;
+      if (shouldSkipDeliveryRow(cells)) {
+        skippedDeliveryRows += 1;
+        continue;
+      }
       const order = cells.find((cell) => cell.col === orderCol)?.value.trim() || "";
       const value = cells.find((cell) => cell.col === trackingCol)?.value || "";
       if (!order || !value.trim()) continue;
@@ -451,7 +455,7 @@
       if (pending.length) tracksByOrder[order] = pending;
       else skippedDeliveredOrders += 1;
     }
-    return { orders: Object.keys(tracksByOrder), tracksByOrder, trackedOrders: deliveryByOrder.size, skippedDeliveredOrders };
+    return { orders: Object.keys(tracksByOrder), tracksByOrder, trackedOrders: deliveryByOrder.size, skippedDeliveredOrders, skippedDeliveryRows };
   }
   async function inspectDeliveryWorkbook(bytes) {
     const files = await unzipEntries(bytes);

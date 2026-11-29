@@ -1265,13 +1265,18 @@ deliveryFileEl.addEventListener("change", async () => {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const inspection = await WB1688TrackingXlsx.inspectDeliveryWorkbook(bytes);
     if (!inspection.orders.length) {
-      if (inspection.skippedDeliveredOrders) {
-        log(`Все ${inspection.skippedDeliveredOrders} заказов уже доставлены. Повторная проверка не требуется.`, "ok");
-        $("deliveryLog").textContent = `Все ${inspection.skippedDeliveredOrders} заказов уже доставлены. Повторная проверка не требуется.`;
-        deliveryChooseBtn.disabled = false;
-        return;
+      if (!inspection.skippedDeliveryRows && !inspection.skippedDeliveredOrders) {
+        throw new Error("В файле нет заказов с трек-номерами.");
       }
-      throw new Error("В файле нет заказов с трек-номерами.");
+      let message = `Все ${inspection.skippedDeliveredOrders} заказов уже доставлены. Повторная проверка не требуется.`;
+      if (inspection.skippedDeliveryRows) {
+        message = "Нет трек-номеров, требующих проверки.";
+        if (inspection.skippedDeliveredOrders) message += ` Доставленных заказов: ${inspection.skippedDeliveredOrders}.`;
+      }
+      log(message, "ok");
+      $("deliveryLog").textContent = message;
+      deliveryChooseBtn.disabled = false;
+      return;
     }
     if (inspection.skippedDeliveredOrders) {
       log(`Пропущено доставленных заказов: ${inspection.skippedDeliveredOrders}.`, "ok");

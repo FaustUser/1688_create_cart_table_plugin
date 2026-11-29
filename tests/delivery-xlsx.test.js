@@ -21,7 +21,8 @@ test("queues only orders that have tracks", () => {
     orders: ["512"],
     tracksByOrder: { "512": ["JT1", "JT2"] },
     trackedOrders: 1,
-    skippedDeliveredOrders: 0
+    skippedDeliveredOrders: 0,
+    skippedDeliveryRows: 0
   });
 });
 
@@ -31,6 +32,9 @@ test("skips a WeChat row while checking other rows of the same order", () => {
     '<row r="3"><c r="A3" t="inlineStr"><is><t>512</t></is></c><c r="B3" t="inlineStr"><is><t>JT3</t></is></c><c r="C3" t="inlineStr"><is><t>через wechat</t></is></c></row>'
   );
   assert.deepEqual(extractDeliveryOrdersFromSheetXml(withWeChat).tracksByOrder, { "512": ["JT1", "JT2"] });
+  const onlyWeChat = withWeChat.replace(/<row r="2">[\s\S]*?<\/row>/, "");
+  assert.deepEqual(extractDeliveryOrdersFromSheetXml(onlyWeChat).orders, []);
+  assert.equal(extractDeliveryOrdersFromSheetXml(onlyWeChat).skippedDeliveryRows, 1);
 
   const result = enrichDeliverySheetXml(withWeChat, [], {
     "512": { JT1: "Доставлено", JT2: "В пути", JT3: "Не удалось проверить" }
@@ -72,12 +76,13 @@ test("matches two rows of one order by their own tracking numbers", () => {
 test("recheck skips delivered tracks and retains their status", () => {
   const first = enrichDeliverySheetXml(sheet, [], { "512": { JT1: "Доставлено", JT2: "В пути" } }).xml;
   assert.deepEqual(extractDeliveryOrdersFromSheetXml(first), {
-    orders: ["512"], tracksByOrder: { "512": ["JT2"] }, trackedOrders: 1, skippedDeliveredOrders: 0
+    orders: ["512"], tracksByOrder: { "512": ["JT2"] }, trackedOrders: 1, skippedDeliveredOrders: 0,
+    skippedDeliveryRows: 0
   });
   const next = enrichDeliverySheetXml(first, [], { "512": { JT2: "Доставлено" } }).xml;
   assert.match(next, /Доставлено\nДоставлено/);
   assert.deepEqual(extractDeliveryOrdersFromSheetXml(next), {
-    orders: [], tracksByOrder: {}, trackedOrders: 1, skippedDeliveredOrders: 1
+    orders: [], tracksByOrder: {}, trackedOrders: 1, skippedDeliveredOrders: 1, skippedDeliveryRows: 0
   });
 });
 
