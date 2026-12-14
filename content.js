@@ -769,14 +769,7 @@ if (!globalThis.__WB1688_CONTENT_LISTENER_INSTALLED__) {
   (async () => {
     try {
       if (msg?.type === "WB_1688_COLLECT_TRACKING") {
-        const timeoutMs = Math.max(1000, Number(msg.timeoutMs || 15000));
-        const started = Date.now();
-        let shipments = [];
-        while (Date.now() - started < timeoutMs) {
-          shipments = WB1688TrackingParser.extractShipments(document, msg.products || []);
-          if (shipments.length && shipments.every((shipment) => shipment.products.length)) break;
-          await sleep(500);
-        }
+        const shipments = WB1688TrackingParser.extractShipments(document, msg.products || []);
         const seenTracks = new Set(shipments.map((shipment) => String(shipment.trackingNumber || "").trim()).filter(Boolean));
         const blockedTracks = new Set((msg.products || []).map((product) => String(product?.offerId || "").trim()).filter(Boolean));
         for (const trackingNumber of WB1688TrackingParser.extractTrackingNumbers(document)) {

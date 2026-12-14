@@ -12,11 +12,11 @@ function extractFunction(name) {
   return source.slice(start, nextFunction === -1 ? source.length : nextFunction);
 }
 
-test("content script collects tracking numbers with bounded polling", () => {
+test("content script returns a tracking snapshot for background polling", () => {
   assert.match(source, /WB_1688_COLLECT_TRACKING/);
   assert.match(source, /WB1688TrackingParser\.extractShipments/);
   assert.match(source, /msg\.products/);
-  assert.match(source, /shipments\.every\(\(shipment\) => shipment\.products\.length\)/);
+  assert.match(source, /sendResponse\(\{ ok: true, shipments, diagnostic \}\)/);
   assert.match(source, /diagnostic/);
 });
 

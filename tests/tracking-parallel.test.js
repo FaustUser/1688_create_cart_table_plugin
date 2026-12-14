@@ -4,7 +4,11 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const { webcrypto } = require("node:crypto");
 
-function makeHarness({ blockScripts = false, tabStatus = "complete", emptyComponents = false, componentDataForOrder, challengeOrder } = {}) {
+function makeHarness({
+  blockScripts = false, tabStatus = "complete", emptyComponents = false, componentDataForOrder,
+  contentDataForOrder = (order) => [{ trackingNumber: `T${order}`, products: [{ offerId: `P${order}` }] }],
+  challengeOrder, virtualTime = false
+} = {}) {
   const values = {};
   const writes = [];
   const tabs = new Map();
@@ -15,10 +19,12 @@ function makeHarness({ blockScripts = false, tabStatus = "complete", emptyCompon
   let nextTabId = 1;
   let peakTabs = 0;
   let workbookCalls = 0;
+  let workbookTracking;
   let scriptCalls = 0;
   let contentCalls = 0;
   let challengeVisible = Boolean(challengeOrder);
   const componentCallsByOrder = {};
+  let now = Date.now();
   let releaseScripts;
   const scriptsGate = blockScripts ? new Promise((resolve) => { releaseScripts = resolve; }) : null;
   const chrome = {
@@ -41,7 +47,7 @@ function makeHarness({ blockScripts = false, tabStatus = "complete", emptyCompon
       async sendMessage(id) {
         contentCalls += 1;
         const order = new URL(tabs.get(id).url).searchParams.get("orderId");
-        return { ok: true, shipments: [{ trackingNumber: `T${order}`, products: [{ offerId: `P${order}` }] }] };
+        return { ok: true, shipments: contentDataForOrder(order, id) };
       },
       onUpdated: { addListener() {}, removeListener() {} }
     },
@@ -55,11 +61,12 @@ function makeHarness({ blockScripts = false, tabStatus = "complete", emptyCompon
         };
         return [{ result: func() }];
       }
+      if (func.name === "readTrackingNumbersFromPageText") return [{ result: [] }];
       scriptCalls += 1;
       if (scriptsGate) await scriptsGate;
       componentCallsByOrder[order] = (componentCallsByOrder[order] || 0) + 1;
       const result = componentDataForOrder
-        ? componentDataForOrder(order, componentCallsByOrder[order])
+        ? componentDataForOrder(order, componentCallsByOrder[order], target.tabId)
         : emptyComponents ? [] : [{ trackData: { order }, productData: { order } }];
       return [{ result }];
     } },
@@ -82,15 +89,24 @@ function makeHarness({ blockScripts = false, tabStatus = "complete", emptyCompon
         products: Array.isArray(productData) ? productData : [{ offerId: `P${trackData.order}` }] };
     } },
     WB1688TrackingMatcher: require("../tracking-matcher.js"),
-    WB1688TrackingXlsx: { async enrichTrackingWorkbook() { workbookCalls += 1; return Uint8Array.of(1); } },
-    setTimeout, clearTimeout, atob, btoa
+    WB1688TrackingXlsx: { async enrichTrackingWorkbook(_source, tracking) {
+      workbookCalls += 1;
+      workbookTracking = tracking;
+      return Uint8Array.of(1);
+    } },
+    setTimeout, clearTimeout, atob, btoa, URL
   };
+  if (virtualTime) {
+    context.Date = class extends Date { static now() { return now; } };
+    context.setTimeout = (resolve, ms) => { now += ms; queueMicrotask(resolve); };
+  }
   vm.runInNewContext(fs.readFileSync(require.resolve("../background.js"), "utf8"), context);
   return {
     values, writes, tabs, downloads, context, openedOrders, activatedTabs,
     solveChallenge() { challengeVisible = false; },
     get peakTabs() { return peakTabs; },
     get workbookCalls() { return workbookCalls; },
+    get workbookTracking() { return workbookTracking; },
     get scriptCalls() { return scriptCalls; },
     get contentCalls() { return contentCalls; },
     releaseScripts() { releaseScripts?.(); },
@@ -149,12 +165,12 @@ test("tracking reads complete component data before the tab load event", async (
 });
 
 test("tracking waits for all product shipments before closing the tab", async () => {
-  const h = makeHarness({ componentDataForOrder(_order, call) {
+  const h = makeHarness({ virtualTime: true, contentDataForOrder: () => [], componentDataForOrder(_order, call) {
     const first = { trackData: { trackingNumber: "TRACK-10001" },
       productData: [{ offerId: "100", title: "First" }] };
     const second = { trackData: { trackingNumber: "TRACK-20002" },
       productData: [{ offerId: "200", title: "Second" }] };
-    return call < 3 ? [first] : [first, second];
+    return call < 21 ? [first] : [first, second];
   } });
   assert.equal((await h.send({
     type: "WB_1688_TRACKING_START", fileName: "orders.xlsx", sourceBase64: btoa("source"),
@@ -165,18 +181,72 @@ test("tracking waits for all product shipments before closing the tab", async ()
   })).ok, true);
   await waitFor(() => h.values.wb1688TrackingJob?.status === "completed");
   assert.equal(h.values.wb1688TrackingJob.shipmentDataByOrder["1"].length, 2);
-  assert.equal(h.contentCalls, 0);
+  assert.deepEqual(h.openedOrders, ["1"]);
 });
 
 test("tracking uses the content fallback when components are missing", async () => {
-  const h = makeHarness({ emptyComponents: true });
+  const h = makeHarness({ emptyComponents: true, virtualTime: true });
   assert.equal((await h.send({
     type: "WB_1688_TRACKING_START", fileName: "orders.xlsx", sourceBase64: btoa("source"),
     orders: ["1"], productsByOrder: {}
   })).ok, true);
   await waitFor(() => h.values.wb1688TrackingJob?.status === "completed");
-  assert.equal(h.contentCalls, 1);
+  assert.ok(h.contentCalls >= 1);
   assert.equal(h.values.wb1688TrackingJob.found, 1);
+});
+
+test("tracking reads a shipment that arrives well after page load in the first attempt", async () => {
+  const h = makeHarness({
+    virtualTime: true,
+    componentDataForOrder: (_order, call) => call < 21 ? [] : [
+      { trackData: { trackingNumber: "TRACK-10001" }, productData: [{ offerId: "100" }] }
+    ],
+    contentDataForOrder: () => []
+  });
+  assert.equal((await h.send({
+    type: "WB_1688_TRACKING_START", fileName: "orders.xlsx", sourceBase64: btoa("source"),
+    orders: ["1"]
+  })).ok, true);
+  await waitFor(() => h.values.wb1688TrackingJob?.status === "completed");
+  assert.deepEqual(Array.from(h.values.wb1688TrackingJob.trackingByOrder["1"]), ["TRACK-10001"]);
+  assert.deepEqual(h.openedOrders, ["1"]);
+  assert.equal(h.workbookCalls, 1);
+});
+
+test("tracking logs timeouts, retries missing or partial results once and merges before export", async () => {
+  const first = { trackData: { trackingNumber: "TRACK-10001" }, productData: [{ offerId: "100" }] };
+  const second = { trackData: { trackingNumber: "TRACK-20002" }, productData: [{ offerId: "200" }] };
+  const h = makeHarness({
+    virtualTime: true,
+    componentDataForOrder: (order, _call, tabId) => {
+      if (order === "1") return tabId <= 3 ? [first] : [second];
+      if (order === "3" && tabId > 3) return [first];
+      return [];
+    },
+    contentDataForOrder: () => []
+  });
+  assert.equal((await h.send({
+    type: "WB_1688_TRACKING_START", fileName: "orders.xlsx", sourceBase64: btoa("source"),
+    orders: ["1", "2", "3"], productsByOrder: { "1": [
+      { link: "https://detail.1688.com/offer/100.html" },
+      { link: "https://detail.1688.com/offer/200.html" }
+    ] }
+  })).ok, true);
+  await waitFor(() => h.values.wb1688TrackingJob?.status === "completed");
+  const state = h.values.wb1688TrackingJob;
+  assert.deepEqual(h.openedOrders, ["1", "2", "3", "1", "2", "3"]);
+  assert.deepEqual(Array.from(state.trackingByOrder["1"]), ["TRACK-10001", "TRACK-20002"]);
+  assert.deepEqual(Array.from(state.trackingByOrder["2"]), []);
+  assert.deepEqual(Array.from(state.trackingByOrder["3"]), ["TRACK-10001"]);
+  const originalAttempts = state.events.filter((event) => event.phase === "order_done");
+  assert.equal(originalAttempts.length, 3);
+  assert.ok(originalAttempts.every((event) => event.outcome === "timeout" && event.elapsedMs >= 35000));
+  const retries = state.events.filter((event) => event.phase === "order_rechecked");
+  assert.deepEqual(Array.from(retries, (event) => event.outcome), ["success", "timeout", "success"]);
+  assert.deepEqual(Array.from(h.workbookTracking["1"]), ["TRACK-10001", "TRACK-20002"]);
+  assert.deepEqual(Array.from(h.workbookTracking["3"]), ["TRACK-10001"]);
+  assert.equal(h.activatedTabs.length, 0);
+  assert.equal(h.workbookCalls, 1);
 });
 
 test("main-world reader uses the waybill label even without a track component", () => {

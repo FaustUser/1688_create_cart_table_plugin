@@ -5,6 +5,7 @@ const TRACKING_SOURCE_KEY = "wb1688TrackingSource";
 const TRACKING_CONCURRENCY = 3;
 const TRACKING_TIMEOUT_MS = 35000;
 const TRACKING_STABLE_MS = 1200;
+const TRACKING_CONTENT_FALLBACK_MS = 3000;
 const DELIVERY_STATE_KEY = "wb1688DeliveryJob";
 const DELIVERY_SOURCE_KEY = "wb1688DeliverySource";
 const DELIVERY_CONCURRENCY = 3;
@@ -257,18 +258,16 @@ function filterShipmentCandidates(shipments, order, expectedProducts) {
   });
 }
 
-async function collectLogisticsFromContentScript(tabId, products, timeoutMs = 5000) {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    const response = await chrome.tabs.sendMessage(tabId, {
-      type: "WB_1688_COLLECT_TRACKING",
-      products,
-      timeoutMs: Math.max(1000, timeoutMs - (Date.now() - started))
-    }).catch(() => null);
-    if (response?.ok && Array.isArray(response.shipments)) return response.shipments;
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  return [];
+async function collectLogisticsFromContentScript(tabId, products) {
+  const response = await chrome.tabs.sendMessage(tabId, {
+    type: "WB_1688_COLLECT_TRACKING", products
+  }).catch(() => null);
+  return response?.ok && Array.isArray(response.shipments) ? response.shipments : [];
+}
+
+function hasCompleteTracking(shipments, expectedProducts) {
+  return shipments.length > 0 && shipments.every((shipment) => shipment.products.length) &&
+    expectedProducts.every((product) => WB1688TrackingMatcher.matchTrackingForRow(product, shipments).length);
 }
 
 function hasCaptchaInPage() {
@@ -305,7 +304,7 @@ async function pauseTrackingForCaptcha(jobId, order, tabId) {
   return true;
 }
 
-async function collectOrderTracking(order, expectedProducts, jobId) {
+async function collectOrderTracking(order, expectedProducts, jobId, previousShipments = []) {
   const started = Date.now();
   let tabId = null;
   let keepCaptchaTab = false;
@@ -314,9 +313,9 @@ async function collectOrderTracking(order, expectedProducts, jobId) {
   let contentMs = null;
   let attempts = 0;
   let source = "";
-  let outcome = "empty";
+  let outcome = "timeout";
   let errorMessage = "";
-  let shipments = [];
+  let shipments = previousShipments;
   try {
     const url = `https://air.1688.com/app/ctf-page/trade-order-detail/index.html?orderId=${encodeURIComponent(order)}&to=logisticsTabTitle`;
     const accepted = await updateTrackingJob(async (state) => {
@@ -328,13 +327,11 @@ async function collectOrderTracking(order, expectedProducts, jobId) {
         "info", "tab_opened", "Открыта вкладка заказа", { order });
     });
     if (!accepted) return null;
-    let completeSince = null;
-    let firstComponentsAt = null;
-    let stableSince = null;
+    const deadline = Date.now() + TRACKING_TIMEOUT_MS;
+    let orderPageUrl = "";
+    let stableSince = 0;
     let stableSignature = "";
-    let componentShipments = [];
-    let readyComponents = false;
-    while (Date.now() - started < TRACKING_TIMEOUT_MS) {
+    while (Date.now() < deadline) {
       const state = await getStoredJob();
       if (state?.id !== jobId || state.status !== "running") return null;
       const currentTab = await chrome.tabs.get(tabId);
@@ -345,68 +342,59 @@ async function collectOrderTracking(order, expectedProducts, jobId) {
       }
       if (/login|signin/i.test(currentUrl)) throw new Error("1688 перенаправил на страницу входа.");
       if (/\/trade-order-detail\/index\.html/.test(currentUrl) &&
-          currentUrl.includes(`orderId=${encodeURIComponent(order)}`)) {
-        if (currentTab.status === "complete" && completeSince == null) completeSince = Date.now();
+          new URL(currentUrl).searchParams.get("orderId") === order) {
+        orderPageUrl = currentUrl;
+        if (navigationMs == null) navigationMs = Date.now() - started;
         attempts += 1;
+        let components = [];
         try {
-          const observed = filterShipmentCandidates(
-            await collectLogisticsFromMainWorld(tabId), order, expectedProducts);
-          if (navigationMs == null) navigationMs = Date.now() - started;
-          if (observed.length) {
-            componentShipments = observed;
-            if (firstComponentsAt == null) firstComponentsAt = Date.now();
-            if (componentMs == null) componentMs = Date.now() - started;
-            const complete = observed.every((shipment) => shipment.products.length);
-            const coversProducts = !expectedProducts.length ||
-              typeof WB1688TrackingMatcher === "undefined" ||
-              expectedProducts.every((product) =>
-                WB1688TrackingMatcher.matchTrackingForRow(product, observed).length);
-            const signature = JSON.stringify(observed.map((shipment) => [
-              shipment.trackingNumber,
-              shipment.products.map((product) => `${product.offerId}|${product.normalizedTitle}`).sort()
-            ]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
-            if (complete && coversProducts) {
-              if (signature !== stableSignature) { stableSignature = signature; stableSince = Date.now(); }
-              if (Date.now() - stableSince >= TRACKING_STABLE_MS) {
-                readyComponents = true;
-                break;
-              }
-            } else {
-              stableSignature = "";
-              stableSince = null;
-            }
-          }
+          components = filterShipmentCandidates(await collectLogisticsFromMainWorld(tabId), order, expectedProducts);
+          errorMessage = "";
         } catch (error) {
-          // The document can still be committing. Retry while the tab remains active.
           errorMessage = String(error?.message || error);
         }
+        if (components.length && componentMs == null) componentMs = Date.now() - started;
+        shipments = mergeShipments(shipments, components);
+        let content = [];
+        if (!hasCompleteTracking(components, expectedProducts) &&
+            Date.now() - started - navigationMs >= TRACKING_CONTENT_FALLBACK_MS) {
+          content = filterShipmentCandidates(await collectLogisticsFromContentScript(tabId, expectedProducts),
+            order, expectedProducts);
+          if (content.length && contentMs == null) contentMs = Date.now() - started;
+          shipments = mergeShipments(shipments, content);
+        }
+        if ((components.length || content.length) && hasCompleteTracking(shipments, expectedProducts)) {
+          const signature = JSON.stringify(shipments.map((shipment) => [
+            shipment.trackingNumber, shipment.products.map(shipmentProductKey).sort()
+          ]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
+          if (signature !== stableSignature) {
+            stableSignature = signature;
+            stableSince = Date.now();
+          }
+          if (Date.now() - stableSince >= TRACKING_STABLE_MS) {
+            outcome = "success";
+            break;
+          }
+        } else {
+          stableSignature = "";
+        }
       }
-      if (firstComponentsAt != null && Date.now() - firstComponentsAt >= 3000) break;
-      if (completeSince != null && Date.now() - completeSince >= 2500) break;
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(500, remaining)));
     }
-    if (readyComponents) {
-      shipments = componentShipments;
-      source = "components";
-    } else {
-      const state = await getStoredJob();
-      if (state?.id !== jobId || state.status !== "running") return null;
-      const contentShipments = await collectLogisticsFromContentScript(tabId, expectedProducts);
-      contentMs = Date.now() - started;
-      shipments = filterShipmentCandidates(mergeShipments(componentShipments, contentShipments), order, expectedProducts);
-      if (shipments.length) source = contentShipments.length ? "components+content" : "components";
-      else {
-        const textShipments = await collectTrackingTextFromMainWorld(tabId).catch(() => []);
-        shipments = filterShipmentCandidates(mergeShipments(textShipments), order, expectedProducts);
-        if (shipments.length) source = "text";
-      }
-    }
+    const state = await getStoredJob();
+    if (state?.id !== jobId || state.status !== "running") return null;
     const currentTab = await chrome.tabs.get(tabId);
     if (await trackingCaptchaStatus(currentTab)) {
       keepCaptchaTab = await pauseTrackingForCaptcha(jobId, order, tabId);
       return null;
     }
-    outcome = shipments.length ? "success" : "empty";
+    source = [componentMs != null ? "components" : "", contentMs != null ? "content" : ""].filter(Boolean).join("+");
+    if (!shipments.length && orderPageUrl && currentTab.url === orderPageUrl) {
+      shipments = filterShipmentCandidates(await collectTrackingTextFromMainWorld(tabId).catch(() => []),
+        order, expectedProducts);
+      if (shipments.length) source = "text";
+    }
     if (outcome === "success") errorMessage = "";
   } catch (error) {
     outcome = "error";
@@ -668,32 +656,54 @@ async function processTrackingJob() {
         const resumed = captchaTabId != null || staleTabs.length > 0;
         const message = captchaTabId != null ? "Поиск треков продолжен"
           : resumed ? "Продолжение после перезапуска" : "Поиск треков запущен";
-        return trackingEvent({ ...metadata, status: "running", activeTabsByOrder: {}, currentTabId: null, currentOrder: "" },
+        const pendingRechecks = current.pendingRechecks ?? Object.keys(current.trackingByOrder)
+          .filter((order) => !current.trackingByOrder[order].length);
+        return trackingEvent({ ...metadata, status: "running", activeTabsByOrder: {}, currentTabId: null,
+          currentOrder: "", pendingRechecks },
           "info", resumed ? "resumed" : "started", message,
           { total: current.orders.length, parallel: TRACKING_CONCURRENCY });
       });
       if (!state) return;
       const pending = state.orders.filter((order) => !Object.hasOwn(state.trackingByOrder, order));
-      await WB1688DeliveryJob.runDeliveryPool(pending, TRACKING_CONCURRENCY, async (order) => {
+      const checkOrder = async (order, recheck = false) => {
         const current = await getStoredJob();
         if (current?.id !== jobId || current.status !== "running") return false;
-        const result = await collectOrderTracking(order, current.productsByOrder?.[order] || [], jobId);
+        const previousShipments = recheck ? current.shipmentDataByOrder?.[order] || [] : [];
+        const result = await collectOrderTracking(order, current.productsByOrder?.[order] || [], jobId, previousShipments);
         if (!result) return false;
-        await updateTrackingJob((latest) => {
+        return Boolean(await updateTrackingJob((latest) => {
           if (latest?.id !== jobId || latest.status !== "running") return null;
           const activeTabsByOrder = { ...latest.activeTabsByOrder };
           delete activeTabsByOrder[order];
+          const pendingRechecks = (latest.pendingRechecks || []).filter((id) => id !== order);
+          if (!recheck && result.outcome !== "success") pendingRechecks.push(order);
           const completed = WB1688TrackingJob.completeOrder(latest, order, result.shipments);
-          const next = { ...completed, status: "running", activeTabsByOrder,
+          const next = { ...completed, status: "running", activeTabsByOrder, pendingRechecks,
             currentOrder: Object.keys(activeTabsByOrder).join(", ") };
-          return trackingEvent(next, result.outcome === "success" ? "info" : "warn", "order_done",
-            result.outcome === "success" ? "Треки получены" : "Треки не получены",
+          const messages = {
+            success: "Треки получены",
+            timeout: result.shipments.length ? "Найденные треки сохранены" : "Данные логистики не получены",
+            error: "Ошибка при проверке заказа"
+          };
+          return trackingEvent(next, result.outcome === "success" ? "info" : "warn",
+            recheck ? "order_rechecked" : "order_done",
+            recheck ? `Повторная проверка. ${messages[result.outcome]}` : messages[result.outcome],
             { order, outcome: result.outcome, ...result.metrics, ...(result.error ? { error: result.error } : {}) });
-        });
+        }));
+      };
+      await WB1688DeliveryJob.runDeliveryPool(pending, TRACKING_CONCURRENCY, checkOrder);
+      state = await updateTrackingJob((current) => {
+        if (current?.id !== jobId || current.status !== "running" || !current.pendingRechecks?.length) return null;
+        return trackingEvent(current, "info", "rechecking", "Повторная проверка заказов перед выгрузкой",
+          { total: current.pendingRechecks.length });
       });
+      for (const order of state?.pendingRechecks || []) {
+        if (!await checkOrder(order, true)) return;
+      }
       state = await updateTrackingJob((current) => {
         if (current?.id !== jobId || current.status !== "running" ||
-            Object.keys(current.trackingByOrder).length !== current.orders.length) return null;
+            Object.keys(current.trackingByOrder).length !== current.orders.length ||
+            current.pendingRechecks?.length) return null;
         return trackingEvent({ ...current, status: "finalizing", currentOrder: "" },
           "info", "finalizing", "Формируется итоговый файл");
       });

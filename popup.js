@@ -1112,7 +1112,9 @@ function renderTrackingState(state) {
           ? "Создаю итоговый файл"
           : state.status === "completed"
             ? `Готово: обработано ${total} заказов`
-            : `Обработано ${processed} из ${total} заказов`;
+            : processed === total && state.pendingRechecks?.length
+              ? `Повторная проверка. Осталось заказов: ${state.pendingRechecks.length}`
+              : `Обработано ${processed} из ${total} заказов`;
   trackingPercentEl.textContent = `${Number(state.progress || 0)}%`;
   trackingProgressFillEl.style.width = `${Number(state.progress || 0)}%`;
   trackingCurrentOrderEl.textContent = state.currentOrder ? `Сейчас: ${state.currentOrder}` : "";
