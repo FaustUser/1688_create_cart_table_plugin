@@ -6,7 +6,7 @@ async function runDeliveryPool(items, limit, handler) {
   await Promise.all(Array.from({ length: workerCount }, async () => {
     while (cursor < items.length) {
       const item = items[cursor++];
-      await handler(item);
+      if (await handler(item) === false) break;
     }
   }));
 }

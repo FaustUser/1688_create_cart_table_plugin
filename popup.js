@@ -1081,6 +1081,7 @@ const trackingFoundEl = $("trackingFound");
 const trackingEmptyEl = $("trackingEmpty");
 const trackingRemainingEl = $("trackingRemaining");
 const trackingStopBtn = $("trackingStop");
+const trackingResumeBtn = $("trackingResume");
 
 function trackingBytesToBase64(bytes) {
   let binary = "";
@@ -1098,17 +1099,20 @@ function renderTrackingState(state) {
   }
   const total = state.orders?.length || 0;
   const processed = Math.max(0, total - Number(state.remaining || 0));
+  const paused = state.status === "paused";
   trackingFileNameEl.textContent = state.fileName || "";
   trackingProgressEl.classList.add("visible");
-  trackingProgressTextEl.textContent = state.status === "failed"
-    ? `Ошибка: ${state.error || "не удалось создать файл"}`
-    : state.status === "cancelled"
-      ? "Обработка остановлена"
-      : state.status === "finalizing"
-        ? "Создаю итоговый файл"
-      : state.status === "completed"
-        ? `Готово: обработано ${total} заказов`
-        : `Обработано ${processed} из ${total} заказов`;
+  trackingProgressTextEl.textContent = paused
+    ? "Пройдите проверку во вкладке 1688 и нажмите «Продолжить»."
+    : state.status === "failed"
+      ? `Ошибка: ${state.error || "не удалось создать файл"}`
+      : state.status === "cancelled"
+        ? "Обработка остановлена"
+        : state.status === "finalizing"
+          ? "Создаю итоговый файл"
+          : state.status === "completed"
+            ? `Готово: обработано ${total} заказов`
+            : `Обработано ${processed} из ${total} заказов`;
   trackingPercentEl.textContent = `${Number(state.progress || 0)}%`;
   trackingProgressFillEl.style.width = `${Number(state.progress || 0)}%`;
   trackingCurrentOrderEl.textContent = state.currentOrder ? `Сейчас: ${state.currentOrder}` : "";
@@ -1116,10 +1120,11 @@ function renderTrackingState(state) {
   trackingEmptyEl.textContent = String(state.empty || 0);
   trackingRemainingEl.textContent = String(state.remaining || 0);
   $("trackingLog").textContent = (state.events || []).map(formatJobEvent).join("\n");
-  const running = ["idle", "running", "finalizing", "cancelling"].includes(state.status);
-  trackingChooseBtn.disabled = running;
-  trackingStopBtn.disabled = !running || ["finalizing", "cancelling"].includes(state.status);
-  trackingStopBtn.style.display = ["idle", "running", "cancelling"].includes(state.status) ? "" : "none";
+  trackingChooseBtn.disabled = ["idle", "running", "paused", "finalizing", "cancelling"].includes(state.status);
+  trackingResumeBtn.hidden = !paused;
+  trackingResumeBtn.disabled = false;
+  trackingStopBtn.disabled = ["finalizing", "cancelling"].includes(state.status);
+  trackingStopBtn.style.display = ["idle", "running", "paused", "cancelling"].includes(state.status) ? "" : "none";
 }
 
 trackingChooseBtn.addEventListener("click", () => trackingFileEl.click());
@@ -1176,6 +1181,17 @@ trackingStopBtn.addEventListener("click", async () => {
   const response = await chrome.runtime.sendMessage({ type: "WB_1688_TRACKING_CANCEL" });
   if (!response?.ok) log(response?.error || "Не удалось остановить обработку.", "err");
   renderTrackingState(response?.state);
+});
+
+trackingResumeBtn.addEventListener("click", async () => {
+  trackingResumeBtn.disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage({ type: "WB_1688_TRACKING_RESUME" });
+    if (!response?.ok) throw new Error(response?.error || "Не удалось продолжить обработку.");
+  } catch (error) {
+    trackingProgressTextEl.textContent = String(error?.message || error);
+    trackingResumeBtn.disabled = false;
+  }
 });
 
 chrome.runtime.onMessage.addListener((message) => {

@@ -4,10 +4,12 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const { webcrypto } = require("node:crypto");
 
-function makeHarness({ blockScripts = false, tabStatus = "complete", emptyComponents = false, componentDataForOrder } = {}) {
+function makeHarness({ blockScripts = false, tabStatus = "complete", emptyComponents = false, componentDataForOrder, challengeOrder } = {}) {
   const values = {};
   const writes = [];
   const tabs = new Map();
+  const openedOrders = [];
+  const activatedTabs = [];
   const downloads = [];
   let listener;
   let nextTabId = 1;
@@ -15,6 +17,7 @@ function makeHarness({ blockScripts = false, tabStatus = "complete", emptyCompon
   let workbookCalls = 0;
   let scriptCalls = 0;
   let contentCalls = 0;
+  let challengeVisible = Boolean(challengeOrder);
   const componentCallsByOrder = {};
   let releaseScripts;
   const scriptsGate = blockScripts ? new Promise((resolve) => { releaseScripts = resolve; }) : null;
@@ -26,12 +29,14 @@ function makeHarness({ blockScripts = false, tabStatus = "complete", emptyCompon
     } },
     tabs: {
       async create({ url }) {
+        openedOrders.push(new URL(url).searchParams.get("orderId"));
         const tab = { id: nextTabId++, url, status: tabStatus };
         tabs.set(tab.id, tab);
         peakTabs = Math.max(peakTabs, tabs.size);
         return tab;
       },
       async get(id) { return tabs.get(id); },
+      async update(id, { active }) { if (active) activatedTabs.push(id); },
       async remove(id) { tabs.delete(id); },
       async sendMessage(id) {
         contentCalls += 1;
@@ -40,10 +45,18 @@ function makeHarness({ blockScripts = false, tabStatus = "complete", emptyCompon
       },
       onUpdated: { addListener() {}, removeListener() {} }
     },
-    scripting: { async executeScript({ target }) {
+    scripting: { async executeScript({ target, func }) {
+      const order = new URL(tabs.get(target.tabId).url).searchParams.get("orderId");
+      if (func.name === "hasCaptchaInPage") {
+        context.document = {
+          querySelectorAll: () => [],
+          title: "1688",
+          body: { innerText: challengeVisible && order === challengeOrder ? "请拖动下方滑块完成验证" : "运单号码" }
+        };
+        return [{ result: func() }];
+      }
       scriptCalls += 1;
       if (scriptsGate) await scriptsGate;
-      const order = new URL(tabs.get(target.tabId).url).searchParams.get("orderId");
       componentCallsByOrder[order] = (componentCallsByOrder[order] || 0) + 1;
       const result = componentDataForOrder
         ? componentDataForOrder(order, componentCallsByOrder[order])
@@ -74,7 +87,8 @@ function makeHarness({ blockScripts = false, tabStatus = "complete", emptyCompon
   };
   vm.runInNewContext(fs.readFileSync(require.resolve("../background.js"), "utf8"), context);
   return {
-    values, writes, tabs, downloads, context,
+    values, writes, tabs, downloads, context, openedOrders, activatedTabs,
+    solveChallenge() { challengeVisible = false; },
     get peakTabs() { return peakTabs; },
     get workbookCalls() { return workbookCalls; },
     get scriptCalls() { return scriptCalls; },
@@ -219,4 +233,46 @@ test("tracking cancellation closes all three tabs and does not create a workbook
   assert.equal(h.values.wb1688TrackingJob.status, "cancelled");
   assert.equal(h.workbookCalls, 0);
   assert.equal(h.downloads.length, 0);
+});
+
+test("tracking stops opening tabs at a CAPTCHA, retains progress and resumes on request", async () => {
+  const h = makeHarness({ challengeOrder: "4" });
+  const started = await h.send({
+    type: "WB_1688_TRACKING_START", fileName: "orders.xlsx", sourceBase64: btoa("source"),
+    orders: ["1", "2", "3", "4", "5", "6", "7", "8"], productsByOrder: {}
+  });
+  assert.equal(started.ok, true);
+  await waitFor(() => h.values.wb1688TrackingJob?.status === "paused" && h.tabs.size === 1);
+  const paused = h.values.wb1688TrackingJob;
+  const [captchaTab] = h.tabs.values();
+  assert.equal(new URL(captchaTab.url).searchParams.get("orderId"), "4");
+  assert.deepEqual(h.activatedTabs, [captchaTab.id]);
+  assert.equal(paused.empty, 0);
+  assert.ok(paused.found > 0);
+  assert.ok(!Object.hasOwn(paused.trackingByOrder, "4"));
+  assert.equal(h.values.wb1688TrackingSource, btoa("source"));
+  assert.equal(h.workbookCalls, 0);
+  const openedBefore = h.openedOrders.length;
+  assert.ok(openedBefore < paused.orders.length);
+  assert.equal((await h.send({ type: "WB_1688_TRACKING_GET" })).state.status, "paused");
+  assert.equal((await h.send({ type: "WB_1688_TRACKING_RESUME" })).ok, false);
+  assert.equal(h.openedOrders.length, openedBefore);
+
+  h.solveChallenge();
+  assert.equal((await h.send({ type: "WB_1688_TRACKING_RESUME" })).ok, true);
+  await waitFor(() => h.values.wb1688TrackingJob?.status === "completed");
+  for (const order of Object.keys(paused.trackingByOrder)) {
+    assert.equal(h.openedOrders.filter((opened) => opened === order).length, 1);
+  }
+  assert.equal(h.values.wb1688TrackingJob.found, 8);
+  assert.equal(h.tabs.size, 0);
+  assert.equal(h.workbookCalls, 1);
+});
+
+test("tracking recognizes a 1688 CAPTCHA redirect before the document is accessible", async () => {
+  const h = makeHarness();
+  assert.equal(await h.context.trackingCaptchaStatus({
+    id: 1, url: "https://air.1688.com/app/ctf-page/_____tmd_____/punish?x5secdata=fixture"
+  }), true);
+  assert.equal(h.scriptCalls, 0);
 });

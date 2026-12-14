@@ -43,7 +43,7 @@ function trackingEvent(state, level, phase, message, details = {}) {
 function updateTrackingJob(updater) {
   const operation = trackingWriteQueue.then(async () => {
     const current = await getStoredJob();
-    const next = updater(current);
+    const next = await updater(current);
     if (next) await publishJob(next);
     return next;
   });
@@ -271,9 +271,44 @@ async function collectLogisticsFromContentScript(tabId, products, timeoutMs = 50
   return [];
 }
 
+function hasCaptchaInPage() {
+  const controls = 'iframe#sufei-dialog-content, iframe[src*="sec.1688.com/query.htm"], .nc_scale .btn_slide';
+  for (const element of document.querySelectorAll(controls)) {
+    if (element.getClientRects().length && getComputedStyle(element).visibility === "visible") return true;
+  }
+  const text = `${document.title}\n${document.body?.innerText || ""}`;
+  return /请拖动下方滑块完成验证|请按住滑块[，,\s]*拖动到最右边|请完成下方验证|verify (?:that )?you are human/i.test(text);
+}
+
+async function trackingCaptchaStatus(tab) {
+  if (/^https:\/\/(?:[\w-]+\.)*1688\.com\/[^?#]*_____tmd_____\/punish(?:[/?#]|$)/i.test(tab.url || "")) {
+    return true;
+  }
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tab.id }, func: hasCaptchaInPage
+  }).catch(() => []);
+  return results[0]?.result ?? null;
+}
+
+async function pauseTrackingForCaptcha(jobId, order, tabId) {
+  const paused = await updateTrackingJob((state) => {
+    if (state?.id !== jobId || state.status !== "running") return null;
+    return trackingEvent({ ...state, status: "paused", captchaTabId: tabId, currentOrder: order },
+      "warn", "captcha", "1688 запросил проверку. Пройдите её во вкладке браузера и нажмите «Продолжить».", { order });
+  });
+  if (!paused) return false;
+  await Promise.all([
+    chrome.tabs.update(tabId, { active: true }).catch(() => {}),
+    ...Object.values(paused.activeTabsByOrder).filter((id) => id !== tabId)
+      .map((id) => chrome.tabs.remove(id).catch(() => {}))
+  ]);
+  return true;
+}
+
 async function collectOrderTracking(order, expectedProducts, jobId) {
   const started = Date.now();
   let tabId = null;
+  let keepCaptchaTab = false;
   let navigationMs = null;
   let componentMs = null;
   let contentMs = null;
@@ -284,10 +319,10 @@ async function collectOrderTracking(order, expectedProducts, jobId) {
   let shipments = [];
   try {
     const url = `https://air.1688.com/app/ctf-page/trade-order-detail/index.html?orderId=${encodeURIComponent(order)}&to=logisticsTabTitle`;
-    const tab = await chrome.tabs.create({ url, active: false });
-    tabId = tab.id;
-    const accepted = await updateTrackingJob((state) => {
+    const accepted = await updateTrackingJob(async (state) => {
       if (state?.id !== jobId || state.status !== "running") return null;
+      const tab = await chrome.tabs.create({ url, active: false });
+      tabId = tab.id;
       const activeTabsByOrder = { ...state.activeTabsByOrder, [order]: tabId };
       return trackingEvent({ ...state, activeTabsByOrder, currentOrder: Object.keys(activeTabsByOrder).join(", ") },
         "info", "tab_opened", "Открыта вкладка заказа", { order });
@@ -304,6 +339,10 @@ async function collectOrderTracking(order, expectedProducts, jobId) {
       if (state?.id !== jobId || state.status !== "running") return null;
       const currentTab = await chrome.tabs.get(tabId);
       const currentUrl = currentTab.url || "";
+      if (await trackingCaptchaStatus(currentTab)) {
+        keepCaptchaTab = await pauseTrackingForCaptcha(jobId, order, tabId);
+        return null;
+      }
       if (/login|signin/i.test(currentUrl)) throw new Error("1688 перенаправил на страницу входа.");
       if (/\/trade-order-detail\/index\.html/.test(currentUrl) &&
           currentUrl.includes(`orderId=${encodeURIComponent(order)}`)) {
@@ -362,13 +401,18 @@ async function collectOrderTracking(order, expectedProducts, jobId) {
         if (shipments.length) source = "text";
       }
     }
+    const currentTab = await chrome.tabs.get(tabId);
+    if (await trackingCaptchaStatus(currentTab)) {
+      keepCaptchaTab = await pauseTrackingForCaptcha(jobId, order, tabId);
+      return null;
+    }
     outcome = shipments.length ? "success" : "empty";
     if (outcome === "success") errorMessage = "";
   } catch (error) {
     outcome = "error";
     errorMessage = String(error?.message || error);
   } finally {
-    if (tabId != null) await chrome.tabs.remove(tabId).catch(() => {});
+    if (tabId != null && !keepCaptchaTab) await chrome.tabs.remove(tabId).catch(() => {});
   }
   return { shipments, outcome, error: errorMessage, metrics: {
     elapsedMs: Date.now() - started, navigationMs, componentMs, contentMs,
@@ -620,18 +664,21 @@ async function processTrackingJob() {
       await Promise.all(staleTabs.map((tabId) => chrome.tabs.remove(tabId).catch(() => {})));
       state = await updateTrackingJob((current) => {
         if (current?.id !== jobId || !["idle", "running"].includes(current.status)) return null;
-        return trackingEvent({ ...current, status: "running", activeTabsByOrder: {}, currentTabId: null, currentOrder: "" },
-          "info", staleTabs.length ? "resumed" : "started",
-          staleTabs.length ? "Продолжение после перезапуска" : "Поиск треков запущен",
+        const { captchaTabId, ...metadata } = current;
+        const resumed = captchaTabId != null || staleTabs.length > 0;
+        const message = captchaTabId != null ? "Поиск треков продолжен"
+          : resumed ? "Продолжение после перезапуска" : "Поиск треков запущен";
+        return trackingEvent({ ...metadata, status: "running", activeTabsByOrder: {}, currentTabId: null, currentOrder: "" },
+          "info", resumed ? "resumed" : "started", message,
           { total: current.orders.length, parallel: TRACKING_CONCURRENCY });
       });
       if (!state) return;
       const pending = state.orders.filter((order) => !Object.hasOwn(state.trackingByOrder, order));
       await WB1688DeliveryJob.runDeliveryPool(pending, TRACKING_CONCURRENCY, async (order) => {
         const current = await getStoredJob();
-        if (current?.id !== jobId || current.status !== "running") return;
+        if (current?.id !== jobId || current.status !== "running") return false;
         const result = await collectOrderTracking(order, current.productsByOrder?.[order] || [], jobId);
-        if (!result) return;
+        if (!result) return false;
         await updateTrackingJob((latest) => {
           if (latest?.id !== jobId || latest.status !== "running") return null;
           const activeTabsByOrder = { ...latest.activeTabsByOrder };
@@ -664,7 +711,7 @@ async function processTrackingJob() {
   } catch (error) {
     const message = String(error?.message || error);
     const state = await getStoredJob();
-    if (state?.id === jobId) {
+    if (state?.id === jobId && state.status !== "paused") {
       await Promise.all(Object.values(state.activeTabsByOrder || {}).map((tabId) => chrome.tabs.remove(tabId).catch(() => {})));
       await updateTrackingJob((current) => current?.id === jobId && !["cancelled", "cancelling"].includes(current.status)
         ? trackingEvent({ ...current, status: "failed", error: message, activeTabsByOrder: {}, currentOrder: "" },
@@ -674,7 +721,9 @@ async function processTrackingJob() {
   } finally {
     processingJob = false;
     const next = await getStoredJob();
-    if (next?.id !== jobId && ["idle", "running", "finalizing"].includes(next?.status)) processTrackingJob();
+    if (next?.status === "idle" || (next?.id !== jobId && ["running", "finalizing"].includes(next?.status))) {
+      processTrackingJob();
+    }
   }
 }
 
@@ -686,7 +735,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "WB_1688_TRACKING_START") {
     (async () => {
       const current = await getStoredJob();
-      if (current && ["idle", "running", "finalizing", "cancelling"].includes(current.status)) throw new Error("Уже выполняется другое задание.");
+      if (current && ["idle", "running", "paused", "finalizing", "cancelling"].includes(current.status)) throw new Error("Уже выполняется другое задание.");
       const delivery = await getStoredDeliveryJob();
       if (delivery && ["idle", "running", "finalizing", "cancelling"].includes(delivery.status)) throw new Error("Уже выполняется другое задание.");
       const created = WB1688TrackingJob.createTrackingJob(msg.fileName, msg.orders, msg.sourceBase64, msg.productsByOrder || {});
@@ -708,6 +757,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     });
     return true;
   }
+  if (msg?.type === "WB_1688_TRACKING_RESUME") {
+    (async () => {
+      const paused = await getStoredJob();
+      if (paused?.status !== "paused") return { ok: true, state: WB1688TrackingJob.snapshot(paused) };
+      const tab = await chrome.tabs.get(paused.captchaTabId).catch(() => null);
+      if (tab && (await trackingCaptchaStatus(tab)) !== false) {
+        return { ok: false, error: "Завершите проверку во вкладке 1688 и снова нажмите «Продолжить»." };
+      }
+      const state = await updateTrackingJob((current) => current?.id === paused.id && current.status === "paused" &&
+        current.captchaTabId === paused.captchaTabId
+        ? { ...current, status: "idle", currentOrder: "" }
+        : null);
+      if (state) processTrackingJob();
+      return { ok: true, state: WB1688TrackingJob.snapshot(state || await getStoredJob()) };
+    })().then(sendResponse).catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
   if (msg?.type === "WB_1688_TRACKING_CANCEL") {
     (async () => {
       const existing = await getStoredJob();
@@ -717,7 +783,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const state = await updateTrackingJob((current) => {
         if (!current) return null;
         if (current.status === "finalizing") throw new Error("Итоговый файл уже создаётся.");
-        if (!["idle", "running", "cancelling"].includes(current.status)) return null;
+        if (!["idle", "running", "paused", "cancelling"].includes(current.status)) return null;
         return trackingEvent({ ...current, status: "cancelling" }, "warn", "cancelling", "Остановка поиска треков");
       });
       if (!state) return { ok: true, state: WB1688TrackingJob.snapshot(await getStoredJob()) };
@@ -734,7 +800,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       const current = await getStoredDeliveryJob();
       const tracking = await getStoredJob();
-      if ([current, tracking].some((job) => job && ["idle", "running", "finalizing", "cancelling"].includes(job.status))) throw new Error("Уже выполняется другое задание.");
+      if ([current, tracking].some((job) => job && ["idle", "running", "paused", "finalizing", "cancelling"].includes(job.status))) throw new Error("Уже выполняется другое задание.");
       const state = {
         jobId: crypto.randomUUID(),
         fileName: msg.fileName,
